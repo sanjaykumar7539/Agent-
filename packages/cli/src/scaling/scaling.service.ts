@@ -85,7 +85,8 @@ export class ScalingService {
 		const { McpServerManager } = await import(
 			'@n8n/n8n-nodes-langchain/dist/nodes/mcp/McpTrigger/McpServer'
 		);
-		McpServerManager.instance(this.logger).setQueueMode(true);
+		const mcpServerManager = McpServerManager.instance(this.logger);
+		mcpServerManager.setQueueMode(true);
 
 		this.logger.debug('Queue setup completed');
 	}

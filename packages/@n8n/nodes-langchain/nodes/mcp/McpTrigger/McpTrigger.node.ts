@@ -168,7 +168,11 @@ export class McpTrigger extends Node {
 				node.typeVersion < 2
 					? req.path.replace(new RegExp(`/${MCP_SSE_SETUP_PATH}$`), `/${MCP_SSE_MESSAGES_PATH}`)
 					: req.path;
-			await mcpServerManager.createServerWithSSETransport(serverName, postUrl, resp);
+
+			// Get connected tools and pass them to the transport for multi-main support
+			// This ensures tools are registered even if POST requests are forwarded from other mains
+			const connectedTools = await getConnectedTools(context, true);
+			await mcpServerManager.createServerWithSSETransport(serverName, postUrl, resp, connectedTools);
 
 			return { noWebhookResponse: true };
 		} else if (webhookName === 'default') {
@@ -185,12 +189,19 @@ export class McpTrigger extends Node {
 				// Check if there is a session and a transport is already established
 				const sessionId = mcpServerManager.getSessionId(req);
 
-				if (sessionId && mcpServerManager.getTransport(sessionId)) {
+				context.logger.debug(
+					`MCP POST request: sessionId=${sessionId}, query=${JSON.stringify(req.query)}, headers.mcp-session-id=${req.headers['mcp-session-id']}`,
+				);
+
+				if (sessionId) {
+					// Session exists - either handle locally or recreate transport for StreamableHTTP
+					// For StreamableHTTP, if transport doesn't exist locally, it will be recreated
 					const connectedTools = await getConnectedTools(context, true);
 					const { wasToolCall, toolCallInfo, messageId } = await mcpServerManager.handlePostMessage(
 						req,
 						resp,
 						connectedTools,
+						serverName,
 					);
 					if (wasToolCall) {
 						// Include tool call info and messageId in workflowData for queue mode execution
@@ -205,7 +216,9 @@ export class McpTrigger extends Node {
 				} else {
 					// If no session is established, this is a setup request
 					// for the StreamableHTTPServerTransport, so we create a new transport
-					await mcpServerManager.createServerWithStreamableHTTPTransport(serverName, resp, req);
+					// Get connected tools and pass them for multi-main support
+					const connectedTools = await getConnectedTools(context, true);
+					await mcpServerManager.createServerWithStreamableHTTPTransport(serverName, resp, req, connectedTools);
 				}
 			}
 

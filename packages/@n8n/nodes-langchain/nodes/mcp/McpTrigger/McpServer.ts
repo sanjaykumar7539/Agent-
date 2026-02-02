@@ -177,6 +177,7 @@ export class McpServerManager {
 		serverName: string,
 		postUrl: string,
 		resp: CompressionResponse,
+		connectedTools?: Tool[],
 	): Promise<void> {
 		const server = new Server(
 			{
@@ -197,6 +198,11 @@ export class McpServerManager {
 		const sessionId = transport.sessionId;
 		this.transports[sessionId] = transport;
 		this.servers[sessionId] = server;
+
+		// Register tools for this session
+		if (connectedTools) {
+			this.tools[sessionId] = connectedTools;
+		}
 
 		resp.on('close', async () => {
 			this.logger.debug(`Deleting transport for ${sessionId}`);
@@ -229,6 +235,7 @@ export class McpServerManager {
 		serverName: string,
 		resp: CompressionResponse,
 		req?: express.Request,
+		connectedTools?: Tool[],
 	): Promise<void> {
 		const server = new Server(
 			{
@@ -245,9 +252,9 @@ export class McpServerManager {
 		const transport = new FlushingStreamableHTTPTransport(
 			{
 				sessionIdGenerator: () => randomUUID(),
-				onsessioninitialized: (sessionId) => {
+				onsessioninitialized: async (sessionId) => {
 					this.logger.debug(`New session initialized: ${sessionId}`);
-					transport.onclose = () => {
+					transport.onclose = async () => {
 						this.logger.debug(`Deleting transport for ${sessionId}`);
 						this.cleanupSessionPendingResponses(sessionId);
 						delete this.tools[sessionId];
@@ -256,6 +263,10 @@ export class McpServerManager {
 					};
 					this.transports[sessionId] = transport;
 					this.servers[sessionId] = server;
+					// Register tools for this session
+					if (connectedTools) {
+						this.tools[sessionId] = connectedTools;
+					}
 				},
 			},
 			resp,
@@ -271,15 +282,68 @@ export class McpServerManager {
 		}
 	}
 
+	/**
+	 * Recreate a StreamableHTTP transport for an existing session on a different main instance.
+	 * This enables multi-main support where POST requests can be load-balanced to any main.
+	 * The transport is recreated with the same session ID, allowing the request to be handled locally.
+	 */
+	private async recreateStreamableHTTPTransport(
+		sessionId: string,
+		serverName: string,
+		connectedTools: Tool[],
+		resp: CompressionResponse,
+	): Promise<void> {
+		const server = new Server(
+			{
+				name: serverName,
+				version: '0.1.0',
+			},
+			{
+				capabilities: {
+					tools: {},
+				},
+			},
+		);
+
+		// Create transport with the EXISTING session ID (not generating a new one)
+		const transport = new FlushingStreamableHTTPTransport(
+			{
+				sessionIdGenerator: () => sessionId,
+			},
+			resp,
+		);
+
+		// Mark transport as initialized and set the session ID since this session was already
+		// initialized on another main. Without this, the SDK would reject requests with either
+		// "Bad Request: Server not initialized" or "Session not found" (404).
+		transport.markAsInitialized(sessionId);
+
+		this.transports[sessionId] = transport;
+		this.servers[sessionId] = server;
+		this.tools[sessionId] = connectedTools;
+
+		transport.onclose = async () => {
+			this.logger.debug(`Deleting recreated transport for ${sessionId}`);
+			this.cleanupSessionPendingResponses(sessionId);
+			delete this.tools[sessionId];
+			delete this.transports[sessionId];
+			delete this.servers[sessionId];
+		};
+
+		this.setUpHandlers(server);
+		await server.connect(transport);
+	}
+
 	async handlePostMessage(
 		req: express.Request,
 		resp: CompressionResponse,
 		connectedTools: Tool[],
+		serverName?: string,
 	): Promise<{ wasToolCall: boolean; toolCallInfo?: McpToolCallInfo; messageId?: string }> {
 		// Session ID can be passed either as a query parameter (SSE transport)
 		// or in the header (StreamableHTTP transport).
 		const sessionId = this.getSessionId(req);
-		const transport = this.getTransport(sessionId as string);
+		let transport = this.getTransport(sessionId as string);
 		const rawBody = req.rawBody.toString();
 		let toolCallInfo = extractToolCallInfo(rawBody);
 		let messageId: string | undefined;
@@ -294,6 +358,18 @@ export class McpServerManager {
 					sourceNodeName: tool.metadata.sourceNodeName,
 				};
 			}
+		}
+
+		// For StreamableHTTP: If no transport exists locally but we have a session ID from header,
+		// recreate the transport on this main instance. This enables multi-main support where
+		// requests can be load-balanced to any main.
+		// SSE is not affected as it uses query parameter for session ID and requires sticky sessions.
+		if (sessionId && !transport && req.headers['mcp-session-id'] && serverName) {
+			this.logger.debug(
+				`Recreating StreamableHTTP transport for session ${sessionId} on this main instance`,
+			);
+			await this.recreateStreamableHTTPTransport(sessionId, serverName, connectedTools, resp);
+			transport = this.getTransport(sessionId);
 		}
 
 		if (sessionId && transport) {
@@ -579,15 +655,19 @@ export class McpServerManager {
 
 				try {
 					if (this._isQueueMode) {
-						// Store pending response for tracking
-						this.storePendingResponse(extra.sessionId, extra.requestId?.toString() ?? '');
-						const toolResultPromise = this.storePendingToolCall(callId, toolName, toolArguments);
+						const requestId = extra.requestId?.toString() ?? '';
 
-						// IMPORTANT: Resolve handlePostMessage so webhook can return and enqueue execution.
-						// The async handler keeps running, waiting for worker response.
+						// Store pending response for tracking
+						this.storePendingResponse(extra.sessionId, requestId);
+
+						// Resolve handlePostMessage so webhook can return and enqueue execution.
 						if (this.resolveFunctions[callId]) {
 							this.resolveFunctions[callId]();
 						}
+
+						// Queue mode: Wait for worker to execute and return the result.
+						// The async handler keeps running, waiting for worker response.
+						const toolResultPromise = this.storePendingToolCall(callId, toolName, toolArguments);
 
 						const WORKER_TIMEOUT_MS = 120000;
 						const timeoutPromise = new Promise<never>((_, reject) => {
@@ -606,7 +686,7 @@ export class McpServerManager {
 								toolName,
 								error: error instanceof Error ? error.message : String(error),
 							});
-							this.removePendingResponse(extra.sessionId, extra.requestId?.toString() ?? '');
+							this.removePendingResponse(extra.sessionId, requestId);
 							throw error;
 						}
 

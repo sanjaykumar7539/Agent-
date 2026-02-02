@@ -45,6 +45,30 @@ export class FlushingStreamableHTTPTransport extends StreamableHTTPServerTranspo
 		this.response = response;
 	}
 
+	/**
+	 * Marks the transport as initialized without going through the full initialization flow.
+	 * This is used for multi-main support when recreating a transport for an existing session
+	 * on a different main instance. The original session was already initialized on another main,
+	 * so we need to mark this recreated transport as initialized to accept subsequent requests.
+	 *
+	 * @param sessionId - The session ID from the original initialization on another main instance.
+	 *                    This must be set to match the mcp-session-id header from incoming requests,
+	 *                    otherwise the SDK will reject requests with 404 "Session not found".
+	 */
+	markAsInitialized(sessionId: string): void {
+		// Access the internal WebStandardStreamableHTTPServerTransport and set both
+		// _initialized = true and sessionId to the existing session's ID.
+		// This is necessary because:
+		// 1. The SDK rejects requests if _initialized is false
+		// 2. The SDK validates mcp-session-id header against its internal sessionId property
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any
+		const transport = this as any;
+		if (transport._webStandardTransport) {
+			transport._webStandardTransport._initialized = true;
+			transport._webStandardTransport.sessionId = sessionId;
+		}
+	}
+
 	async send(message: JSONRPCMessage): Promise<void> {
 		await super.send(message);
 		this.response.flush();
