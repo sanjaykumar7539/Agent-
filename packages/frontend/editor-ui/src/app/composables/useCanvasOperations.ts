@@ -1420,12 +1420,9 @@ export function useCanvasOperations() {
 						lastInteractedWithNode.position[1] + yOffset,
 					];
 
-					// When inserting via edge plus button, adjust Y to fit within overlapping sticky notes
+					// When inserting via edge plus button, keep Y aligned to preserve vertical line
 					if (lastInteractedWithNodeConnection) {
-						const adjustedY = getYPositionForStickyOverlap(position, nodeSize);
-						if (adjustedY !== null) {
-							position = [position[0], adjustedY];
-						}
+						position = [position[0], lastInteractedWithNode.position[1]];
 					}
 				}
 			}
@@ -1530,27 +1527,48 @@ export function useCanvasOperations() {
 	function getNodesToShift(
 		insertPosition: XYPosition,
 		sourceNodeName: string,
-	): { nodesToMove: INodeUi[]; stickiesToStretch: INodeUi[] } {
+		nodeSize: [number, number] = DEFAULT_NODE_SIZE,
+	): {
+		nodesToMove: INodeUi[];
+		stickiesToStretch: INodeUi[];
+		stickiesToRepositionBehindNewNode: INodeUi[];
+	} {
 		const allNodes = Object.values(workflowsStore.nodesByName);
 		const insertX = insertPosition[0];
 		const insertY = insertPosition[1];
 		const yTolerance = DEFAULT_NODE_SIZE[1] * 2; // Nodes within ~2 node heights are considered "similar Y"
+		const isRegularNode = (node: INodeUi) => node.type !== STICKY_NODE_TYPE;
+		const isStickyNode = (node: INodeUi) => node.type === STICKY_NODE_TYPE;
+		const getNodeCenter = (node: INodeUi) => ({
+			x: node.position[0] + DEFAULT_NODE_SIZE[0] / 2,
+			y: node.position[1] + DEFAULT_NODE_SIZE[1] / 2,
+		});
+		const isSimilarY = (node: INodeUi) => Math.abs(node.position[1] - insertY) <= yTolerance;
+		const overlapsInsertX = (node: INodeUi) => {
+			const nodeRightEdge = node.position[0] + DEFAULT_NODE_SIZE[0];
+			return nodeRightEdge > insertX || node.position[0] >= insertX;
+		};
+		const insertRect = {
+			x: insertX,
+			y: insertY,
+			width: nodeSize[0],
+			height: nodeSize[1],
+		};
+		const insertCenter = {
+			x: insertX + nodeSize[0] / 2,
+			y: insertY + nodeSize[1] / 2,
+		};
 
 		// Step 1: Find initial candidates - nodes that overlap with or are to the right of insertion
 		// A node overlaps if its right edge extends into the insertion area
 		const initialCandidates = allNodes.filter((node) => {
-			if (node.type === STICKY_NODE_TYPE) return false;
+			if (!isRegularNode(node)) return false;
 			if (node.name === sourceNodeName) return false;
-			const isSimilarY = Math.abs(node.position[1] - insertY) <= yTolerance;
-			// Node overlaps or is to the right if its right edge is past the insertion X
-			// or its left edge is at/past the insertion X
-			const nodeRightEdge = node.position[0] + DEFAULT_NODE_SIZE[0];
-			const overlapsOrIsToTheRight = nodeRightEdge > insertX || node.position[0] >= insertX;
-			return isSimilarY && overlapsOrIsToTheRight;
+			return isSimilarY(node) && overlapsInsertX(node);
 		});
 
 		// Step 2: Add all downstream connected nodes from initial candidates
-		const candidateNames = new Set(initialCandidates.map((n) => n.name));
+		const candidateNames = new Set(initialCandidates.map((node) => node.name));
 		for (const candidate of initialCandidates) {
 			const downstream = workflowHelpers.getConnectedNodes(
 				'downstream',
@@ -1564,32 +1582,29 @@ export function useCanvasOperations() {
 					if (!node) {
 						return false;
 					}
-					const nodeRightEdge = node.position[0] + DEFAULT_NODE_SIZE[0];
-
 					// Check if the current node visually overlaps with, or is entirely to the right of,
 					// the new insertion point (insertX).
-					const overlapsOrIsToTheRight = nodeRightEdge > insertX || node.position[0] >= insertX;
-
-					return overlapsOrIsToTheRight;
+					return overlapsInsertX(node);
 				})
 				.forEach((name) => candidateNames.add(name));
 		}
 
 		// Step 3: Get all candidate regular nodes (they overlap with or are downstream of insertion)
 		const regularNodesToMove = allNodes.filter((node) => {
-			if (node.type === STICKY_NODE_TYPE) return false;
+			if (!isRegularNode(node)) return false;
 			return candidateNames.has(node.name);
 		});
 
-		// Step 4: Find sticky notes that need moving or stretching
+		// Step 4: Find sticky notes that need moving, stretching, or repositioning
 		const stickiesToStretch: INodeUi[] = [];
 		const stickiesToMove: INodeUi[] = [];
-		const stickyNodes = allNodes.filter((node) => node.type === STICKY_NODE_TYPE);
+		const stickiesToRepositionBehindNewNode: INodeUi[] = [];
+		const stickyNodes = allNodes.filter(isStickyNode);
 
 		// Calculate the vertical area that will be affected (insertion point + nodes being moved)
 		const affectedMinY = Math.min(insertY, ...regularNodesToMove.map((n) => n.position[1]));
 		const affectedMaxY = Math.max(
-			insertY + DEFAULT_NODE_SIZE[1],
+			insertY + nodeSize[1],
 			...regularNodesToMove.map((n) => n.position[1] + DEFAULT_NODE_SIZE[1]),
 		);
 
@@ -1601,15 +1616,56 @@ export function useCanvasOperations() {
 			const stickyBottom = stickyTop + stickyRect.height;
 			const overlapsVertically = !(stickyBottom <= affectedMinY || stickyTop >= affectedMaxY);
 
-			// Sticky should be moved if its left edge is at or past the insertion position
-			if (stickyLeftEdge >= insertX && overlapsVertically) {
+			// Check if insertion center is inside the sticky (sticky marking insertion point)
+			const insertCenterInsideSticky =
+				insertCenter.x >= sticky.position[0] &&
+				insertCenter.x <= sticky.position[0] + stickyRect.width &&
+				insertCenter.y >= sticky.position[1] &&
+				insertCenter.y <= sticky.position[1] + stickyRect.height;
+
+			const stickyCenter = {
+				x: sticky.position[0] + stickyRect.width / 2,
+				y: sticky.position[1] + stickyRect.height / 2,
+			};
+			const nodeCenterThreshold = {
+				x: nodeSize[0] / 2,
+				y: nodeSize[1] / 2,
+			};
+			const associatedWithMovedNode = regularNodesToMove.some((node) => {
+				const nodeCenter = getNodeCenter(node);
+				return (
+					Math.abs(nodeCenter.x - stickyCenter.x) <= nodeCenterThreshold.x &&
+					Math.abs(nodeCenter.y - stickyCenter.y) <= nodeCenterThreshold.y
+				);
+			});
+
+			const insertCenterNearStickyCenter =
+				Math.abs(insertCenter.x - stickyCenter.x) <= nodeCenterThreshold.x &&
+				Math.abs(insertCenter.y - stickyCenter.y) <= nodeCenterThreshold.y;
+			const insertRectOverlapsSticky = doRectsOverlap(insertRect, stickyRect);
+
+			if (associatedWithMovedNode && overlapsVertically) {
+				// Sticky overlaps with a node that will move - move it with that node
 				stickiesToMove.push(sticky);
-			}
-			// Sticky should be stretched if:
-			// 1. Its left edge is before the insertion position
-			// 2. Its right edge extends into or past the insertion position
-			// 3. It overlaps vertically with the affected area
-			else if (stickyLeftEdge < insertX && stickyRightEdge >= insertX && overlapsVertically) {
+			} else if (
+				(insertRectOverlapsSticky || (insertCenterInsideSticky && insertCenterNearStickyCenter)) &&
+				!associatedWithMovedNode
+			) {
+				// Sticky is at insertion point - reposition it behind the new node after shifting
+				stickiesToRepositionBehindNewNode.push(sticky);
+			} else if (stickyLeftEdge >= insertX && overlapsVertically) {
+				// Sticky should be moved if its left edge is at or past the insertion position
+				stickiesToMove.push(sticky);
+			} else if (
+				stickyLeftEdge < insertX &&
+				stickyRightEdge >= insertX &&
+				overlapsVertically &&
+				!insertCenterInsideSticky
+			) {
+				// Sticky should be stretched if:
+				// 1. Its left edge is before the insertion position
+				// 2. Its right edge extends into or past the insertion position
+				// 3. It overlaps vertically with the affected area
 				stickiesToStretch.push(sticky);
 			}
 		}
@@ -1617,7 +1673,7 @@ export function useCanvasOperations() {
 		// Combine regular nodes and stickies to move
 		const nodesToMove = [...regularNodesToMove, ...stickiesToMove];
 
-		return { nodesToMove, stickiesToStretch };
+		return { nodesToMove, stickiesToStretch, stickiesToRepositionBehindNewNode };
 	}
 
 	/**
@@ -1663,13 +1719,16 @@ export function useCanvasOperations() {
 				const STICKY_HEADER_HEIGHT = 40;
 				const stickyContentTop = sticky.position[1] + STICKY_HEADER_HEIGHT;
 				const stickyContentBottom = sticky.position[1] + stickyRect.height - GRID_SIZE;
+				const maxY = stickyContentBottom - nodeSize[1];
 
-				// Calculate the ideal Y position centered in the sticky's content area
-				const contentHeight = stickyContentBottom - stickyContentTop;
-				const centeredY = stickyContentTop + (contentHeight - nodeSize[1]) / 2;
+				// Keep the original Y to preserve a straight line, if it fits inside content
+				const desiredY = Math.round(insertPosition[1] / GRID_SIZE) * GRID_SIZE;
+				if (desiredY >= stickyContentTop && desiredY <= maxY) {
+					return desiredY;
+				}
 
-				// Ensure the position is grid-aligned
-				return Math.round(centeredY / GRID_SIZE) * GRID_SIZE;
+				// Otherwise don't adjust (let shift logic handle it)
+				return null;
 			}
 		}
 
@@ -1702,6 +1761,7 @@ export function useCanvasOperations() {
 	 * Moves downstream nodes when inserting a node between existing nodes.
 	 * Only moves nodes if there isn't enough space for the new node.
 	 * Sticky notes that overlap the insertion area are stretched instead of moved.
+	 * Stickies at the insertion point are repositioned behind the new node.
 	 */
 	function shiftDownstreamNodesPosition(
 		sourceNodeName: string,
@@ -1731,8 +1791,12 @@ export function useCanvasOperations() {
 			return;
 		}
 
-		// Get nodes to shift and stickies to stretch
-		const { nodesToMove, stickiesToStretch } = getNodesToShift(insertPosition, sourceNodeName);
+		// Get nodes to shift and stickies to stretch/reposition
+		const { nodesToMove, stickiesToStretch, stickiesToRepositionBehindNewNode } = getNodesToShift(
+			insertPosition,
+			sourceNodeName,
+			nodeSize,
+		);
 
 		// Move regular nodes to the right
 		for (const node of nodesToMove) {
@@ -1749,6 +1813,39 @@ export function useCanvasOperations() {
 		// Stretch sticky notes instead of moving them
 		for (const sticky of stickiesToStretch) {
 			stretchStickyNote(sticky, margin, { trackHistory });
+		}
+
+		// Reposition stickies that were at the insertion point behind the new node.
+		// Keep original sticky dimensions and center on the insert position.
+		for (const sticky of stickiesToRepositionBehindNewNode) {
+			const stickyRect = getNodeRect(sticky);
+			const targetWidth =
+				(typeof sticky.parameters.width === 'number' && sticky.parameters.width) ||
+				stickyRect.width;
+			const targetHeight =
+				(typeof sticky.parameters.height === 'number' && sticky.parameters.height) ||
+				stickyRect.height;
+			const newParameters = {
+				...sticky.parameters,
+				width: targetWidth,
+				height: targetHeight,
+			};
+			replaceNodeParameters(sticky.id, sticky.parameters as INodeParameters, newParameters, {
+				trackHistory,
+				trackBulk: false,
+			});
+			const newNodeCenterX = insertPosition[0] + nodeSize[0] / 2;
+			const newNodeCenterY = insertPosition[1] + nodeSize[1] / 2;
+			const newStickyX = newNodeCenterX - targetWidth / 2;
+			const newStickyY = newNodeCenterY - targetHeight / 2;
+			updateNodePosition(
+				sticky.id,
+				{
+					x: Math.round(newStickyX / GRID_SIZE) * GRID_SIZE,
+					y: Math.round(newStickyY / GRID_SIZE) * GRID_SIZE,
+				},
+				{ trackHistory },
+			);
 		}
 	}
 
